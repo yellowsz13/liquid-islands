@@ -2,7 +2,7 @@
 // @id              taskbar-liquid-glass-islands
 // @name            Liquid Islands
 // @description     Real-time refracting glass islands for the Windows 11 taskbar and system tray.
-// @version         1.9.7
+// @version         1.9.9
 // @author          lightshock
 // @github          https://github.com/yellowsz13
 // @donateUrl       https://ko-fi.com/lightshock
@@ -116,8 +116,11 @@ icons and may freeze while the wallpaper is covered.
 If you start with a maximized app and no cached frame, the mod mirrors a
 visible patch of the transparent taskbar through the lens. This temporary
 reflection can repeat details and may include widgets outside the islands.
-Press **Win + D**, leave the desktop visible for a second, then press
-**Win + D** again to refresh the full strip. The mod never loads the
+Both the wallpaper and the progressive window blend track the background.
+On each monitor, the mod compares a small exposed sample with the same
+area of the renderer. Repeated mismatches use the visible patch instead. During a switch the last usable reflection stays visible until
+a replacement is available. If the entire background is hidden, refresh
+can be delayed until some wallpaper becomes visible. The mod never loads the
 Windows wallpaper file or changes Wallpaper Engine settings.
 
 If no usable area is visible, the mod keeps the highlights while it waits.
@@ -379,7 +382,7 @@ draws on [Island Media Controls](https://github.com/usho-lear/island-media-contr
   $name: Minimum island gap (px)
 - wallpaperOnly: false
   $name: Wallpaper only
-  $description: Keep both glass islands on the wallpaper and ignore all app windows. Overrides the maximized app setting. Show the desktop for a second to refresh the fallback image.
+  $description: Keep both glass islands on the wallpaper and ignore all app windows. Overrides the maximized app setting. The fallback tracks changes in exposed wallpaper beside the islands.
 - wallpaperWhenMaximized: true
   $name: Wallpaper reflection for maximized apps
   $description: Switches both glass islands to the desktop background for maximized or fullscreen windows. Normal windows follow the distance setting.
@@ -4374,7 +4377,107 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
         int w = 0, h = 0;
         bool complete = false;
         std::vector<UINT32> bgra;
+        RECT area{};
     };
+
+    // A small sample outside the lenses can signal a scene change even
+    // with a maximized app and no Windows wallpaper notification.
+    struct BackgroundProbe {
+        UINT32 rgb[48]{};
+        int width = 0, height = 0;
+        bool pending = false, refresh = false;
+        // Store one exposed rectangle per monitor. Only the renderer thread
+        // examines this data. No readback is needed on ordinary frames.
+        VisiblePixels reference;
+        bool verify = false, rejected = false;
+        unsigned misses = 0;
+        ULONGLONG sampled = 0;
+        static constexpr UINT span = 16;
+        static constexpr UINT rows = 6;
+
+        bool ready(ULONGLONG now) const {
+            return verify && now - sampled <= 600 && reference.w >= 16 &&
+                   reference.h >= 2 && !reference.complete;
+        }
+
+        int startX(unsigned i) const {
+            return (reference.w - int(span)) * (1 + 2 * int(i % 3)) / 6;
+        }
+        int startY(unsigned i) const {
+            return (reference.h - 1) * (1 + 2 * int(i / 3)) / 4;
+        }
+
+        // Compare average colors, ignoring isolated widgets and small
+        // differences due to animation, color conversion or frame timing.
+        bool compare(const UINT32* data) {
+            verify = false;
+            unsigned mismatches = 0;
+            for (unsigned i = 0; i < rows; ++i) {
+                auto ref = reference.bgra.data() +
+                           startY(i) * reference.w + startX(i);
+                int distance = 0;
+                for (int shift : {0, 8, 16}) {
+                    int sum = 0;
+                    for (unsigned j = 0; j < span; ++j) {
+                        sum += int((data[i * span + j] >> shift) & 255);
+                        sum -= int((ref[j] >> shift) & 255);
+                    }
+                    distance += std::abs(sum);
+                }
+                if (distance > 105 * int(span))
+                    ++mismatches;
+            }
+            bool wasRejected = rejected;
+            if (mismatches >= 5) {
+                if (misses < 2)
+                    ++misses;
+                if (misses >= 2)
+                    rejected = true;
+            } else {
+                misses = 0;
+                if (mismatches <= 2)
+                    rejected = false;
+            }
+            return wasRejected != rejected;
+        }
+        ULONGLONG next = 0, forced = 0;
+
+        bool changed(const VisiblePixels& pixels) {
+            if (pixels.w <= 0 || pixels.h <= 0 || pixels.complete)
+                return false;
+            bool baseline = width == 0;
+            bool resized = width != pixels.w || height != pixels.h;
+            UINT32 sample[48]{};
+            int different = 0;
+            for (int i = 0; i < 48; ++i) {
+                int x = (2 * (i % 12) + 1) * pixels.w / 24;
+                int y = (2 * (i / 12) + 1) * pixels.h / 8;
+                sample[i] = pixels.bgra[y * pixels.w + x];
+                for (int shift : {0, 8, 16}) {
+                    int a = (sample[i] >> shift) & 255;
+                    int b = (rgb[i] >> shift) & 255;
+                    if (std::abs(a - b) >= 12) {
+                        ++different;
+                        break;
+                    }
+                }
+            }
+            // Confirm a broad change twice to ignore brief overlays.
+            if (!baseline && (resized || different >= 8) && !pending) {
+                pending = true;
+                return false;
+            }
+            pending = false;
+            if (!baseline && !resized && different < 8)
+                return false;
+            width = pixels.w;
+            height = pixels.h;
+            std::copy_n(sample, 48, rgb);
+            return !baseline;
+        }
+    };
+    BackgroundProbe background;
+    ULONGLONG nextRendererScan = 0;
 
     bool ReadVisiblePixels(const RECT& rect, VisiblePixels& out) {
         const int w = rect.right - rect.left, h = rect.bottom - rect.top;
@@ -4419,6 +4522,7 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
             DeleteDC(memory);
         ReleaseDC(nullptr, screen);
         if (usable) {
+            out.area = rect;
             out.w = w;
             out.h = h;
         }
@@ -4440,23 +4544,33 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
             return false;
         RECT bar{}, patch{};
         UINT dpi = GetDpiForWindow(taskbar);
-        if (!GetWindowRect(taskbar, &bar) ||
-            !ExposedTaskbarPatch(layout, bar, dpi ? dpi : 96, patch))
+        if (!GetWindowRect(taskbar, &bar))
             return false;
-        // Avoid the last window position during a live layout change.
-        RECT previous{}, overlap{};
+        RECT previous{};
         if (IsWindowVisible(g_hwnd) && GetWindowRect(g_hwnd, &previous) &&
-            IntersectRect(&overlap, &previous, &patch) &&
             !EqualRect(&previous, &layout.glass))
+            return false;
+        // Prefer uncovered desktop beside the glass, above the tray.
+        // This stays clear of clock text and taskbar button highlights.
+        int edge = std::min<int>(layout.dock.left, layout.glass.left) - 12;
+        int bottom = std::min<int>(bar.top, layout.glass.bottom) - 3;
+        RECT side{std::max<int>(layout.monitor.left + 8, edge - 160),
+                  bottom - 32, edge, bottom};
+        if (side.right - side.left >= 24 && side.top >= layout.monitor.top &&
+            ExposedArea(side, taskbar, false) &&
+            ReadVisiblePixels(side, out) && ExposedArea(side, taskbar, false))
+            return true;
+        if (!ExposedTaskbarPatch(layout, bar, dpi ? dpi : 96, patch))
             return false;
         return ExposedArea(patch, taskbar, true) &&
                ReadVisiblePixels(patch, out) &&
                ExposedArea(patch, taskbar, true);
     }
 
-    bool InstallVisibleBackgroundLocked(const VisiblePixels& pixels) {
+    bool InstallVisibleBackgroundLocked(const VisiblePixels& pixels,
+                                        bool replace) {
         if (pixels.w <= 0 || pixels.h <= 0 || !g_regionTexture ||
-            g_desktopTexture)
+            (g_desktopTexture && !replace))
             return false;
         const UINT pitch = static_cast<UINT>(pixels.w) * 4;
         if (pixels.complete) {
@@ -4465,9 +4579,11 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
             D3D11_TEXTURE2D_DESC desc{};
             g_regionTexture->GetDesc(&desc);
             D3D11_SUBRESOURCE_DATA data{pixels.bgra.data(), pitch, 0};
-            if (FAILED(g_d3dDevice->CreateTexture2D(&desc, &data,
-                                                    g_desktopTexture.put())))
+            winrt::com_ptr<ID3D11Texture2D> fresh;
+            if (FAILED(g_d3dDevice->CreateTexture2D(&desc, &data, fresh.put())))
                 return false;
+            g_desktopTexture = std::move(fresh);
+            g_candidateReady = false;
             g_lastDesktopCopy = GetTickCount64();
             g_patchBitmap = nullptr;
             return true;
@@ -4486,6 +4602,12 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
         if (FAILED(g_d2dContext->CreateBitmap(size, pixels.bgra.data(), pitch,
                                               &props, patch.put())))
             return false;
+        // Commit only after D2D accepted the replacement.
+        g_desktopTexture = nullptr;
+        g_wallOwner = nullptr;
+        g_wallView = nullptr;
+        g_candidateReady = false;
+        g_lastDesktopCopy = 0;
         g_patchBitmap = std::move(patch);
         return true;
     }
@@ -4949,8 +5071,22 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
                OpenEngine(renderer, root, layout);
     }
 
+    void CheckRenderer(const Layout& layout, ULONGLONG now) {
+        if (!g_engine.pool || now < nextRendererScan)
+            return;
+        nextRendererScan = now + 2000;
+        EngineSearch current{layout.monitor};
+        EnumWindows(FindEngineHost, reinterpret_cast<LPARAM>(&current));
+        if (current.renderer && current.renderer != g_engine.renderer) {
+            Wh_Log(L"Wallpaper renderer changed");
+            CloseEngine();
+            engineWatch = {};
+        }
+    }
+
     void ManageEngine(const Layout& layout) {
         const auto now = GetTickCount64();
+        CheckRenderer(layout, now);
         if (g_engine.pool) {
             RECT latest{};
             HWND root = GetAncestor(g_engine.renderer, GA_ROOT);
@@ -4960,12 +5096,21 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
                 !GetWindowRect(g_engine.target, &latest) ||
                 !EqualRect(&latest, &g_engine.windowBounds)) {
                 CloseEngine();
+            } else if (background.rejected && g_engine.hasFrame &&
+                       g_engine.target == g_engine.renderer) {
+                HWND renderer = g_engine.renderer;
+                CloseEngine();
+                if (OpenEngineHost(renderer, layout))
+                    return;
+                g_engine.nextProbe = now + 3000;
             } else if (g_engine.hasFrame && engineWatch.recover(now)) {
                 Wh_Log(L"Reopening stalled wallpaper capture");
                 // Keep the cached texture and swap chain until a new frame
                 // arrives.
                 CloseEngine();
-            } else if (!g_engine.hasFrame && now - g_engine.started > 700) {
+            } else if (!g_engine.hasFrame &&
+                       now - g_engine.started >
+                           (background.rejected ? 2400u : 700u)) {
                 HWND renderer = g_engine.renderer;
                 bool direct = g_engine.target == renderer;
                 CloseEngine();
@@ -4998,15 +5143,18 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
 
     // Probe six locations to avoid rejecting a valid dark wallpaper solely
     // because the center of the scene is black. One readback covers all probes.
-    bool UsableWallpaperFrameLocked(ID3D11Texture2D* texture,
-                                    const D3D11_BOX& box) {
+    bool UsableWallpaperFrameLocked(
+        ID3D11Texture2D* texture,
+        const D3D11_BOX& box,
+        const D3D11_TEXTURE2D_DESC* engine = nullptr) {
         constexpr UINT segment = 32;
         if (box.right <= box.left || box.bottom <= box.top)
             return false;
         const UINT width = (std::min)(segment, box.right - box.left);
         if (!g_checkRow) {
             D3D11_TEXTURE2D_DESC d{};
-            d.Width = segment * 6;
+            d.Width = segment * 6 +
+                      BackgroundProbe::rows * BackgroundProbe::span;
             d.Height = d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
             d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
             d.Usage = D3D11_USAGE_STAGING;
@@ -5024,13 +5172,44 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
             g_d3dContext->CopySubresourceRegion(g_checkRow.get(), 0, i * width,
                                                 0, 0, texture, 0, &line);
         }
+        const auto now = GetTickCount64();
+        D3D11_BOX sample{};
+        bool verify = engine && background.ready(now) &&
+                      WallpaperCrop(background.reference.area, g_engine.bounds,
+                                    engine->Width, engine->Height, sample);
+        if (verify) {
+            for (UINT i = 0; i < BackgroundProbe::rows; ++i) {
+                UINT x = sample.left + background.startX(i);
+                UINT y = sample.top + background.startY(i);
+                D3D11_BOX line{x, y, 0, x + BackgroundProbe::span, y + 1, 1};
+                g_d3dContext->CopySubresourceRegion(
+                    g_checkRow.get(), 0, segment * 6 + i * BackgroundProbe::span,
+                    0, 0, texture, 0, &line);
+            }
+        }
         D3D11_MAPPED_SUBRESOURCE map{};
         if (FAILED(g_d3dContext->Map(g_checkRow.get(), 0, D3D11_MAP_READ, 0,
                                      &map)))
             return false;
         bool ok = HasImage(static_cast<const BYTE*>(map.pData), width * 6);
+        bool switched = false;
+        if (ok && verify) {
+            auto row = static_cast<const UINT32*>(map.pData);
+            switched = background.compare(row + segment * 6);
+            if (background.misses == 1)
+                background.next = now + 300;
+        }
         g_d3dContext->Unmap(g_checkRow.get(), 0);
-        return ok;
+        if (switched) {
+            Wh_Log(L"Wallpaper check: %s",
+                   background.rejected ? L"using visible patch"
+                                       : L"renderer matches again");
+            if (background.rejected) {
+                background.refresh = true;
+                background.next = 0;
+            }
+        }
+        return ok && !(engine && background.rejected);
     }
 
     bool WallpaperCrop(RECT region,
@@ -5053,6 +5232,17 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
         return true;
     }
 
+    // Never paint the wallpaper directly over the live window layer.
+    // Its mask blends the two textures during DrawLocked.
+    void BackgroundChangedLocked() {
+        if (g_wallpaperActive)
+            g_regionValid = false;
+        else if (g_regionValid && g_source == ReflectionSource::Screen)
+            g_drawPending = true;
+    }
+
+    ULONGLONG nextBlendFrame = 0;
+
     void PollEngine() {
         if (!g_engine.pool || g_stop || !IsWindow(g_engine.renderer))
             return;
@@ -5062,9 +5252,12 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
                 return;
             {
                 std::lock_guard lock(g_mutex);
-                if (!captureHeld() && g_wallpaperActive && g_layoutValid &&
-                    g_regionTexture &&
-                    (!g_engine.hasFrame || CanDrawNowLocked())) {
+                auto now = GetTickCount64();
+                bool due = g_wallpaperActive ? CanDrawNowLocked()
+                                             : now >= nextBlendFrame;
+                if (!captureHeld() && g_layoutValid && g_regionTexture &&
+                    (!g_engine.hasFrame || due) &&
+                    (!background.rejected || background.ready(now))) {
                     auto size = frame.ContentSize();
                     D3D11_BOX box{};
                     if (WallpaperCrop(g_layout.region, g_engine.bounds,
@@ -5083,10 +5276,8 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
                         texture->GetDesc(&desc);
                         if (box.right <= desc.Width &&
                             box.bottom <= desc.Height &&
-                            UsableWallpaperFrameLocked(texture.get(), box)) {
-                            g_d3dContext->CopySubresourceRegion(
-                                g_regionTexture.get(), 0, 0, 0, 0,
-                                texture.get(), 0, &box);
+                            UsableWallpaperFrameLocked(texture.get(), box,
+                                                       &desc)) {
                             if (!g_desktopTexture) {
                                 D3D11_TEXTURE2D_DESC cacheDesc{};
                                 g_regionTexture->GetDesc(&cacheDesc);
@@ -5094,18 +5285,32 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
                                     &cacheDesc, nullptr,
                                     g_desktopTexture.put());
                             }
-                            if (g_desktopTexture)
-                                g_d3dContext->CopyResource(
-                                    g_desktopTexture.get(),
-                                    g_regionTexture.get());
-                            g_patchBitmap = nullptr;
-                            SetSourceLocked(g_engine.renderer == g_engine.target
-                                                ? ReflectionSource::Renderer
-                                                : ReflectionSource::Host);
-                            g_regionValid = true;
-                            g_engine.hasFrame = true;
-                            engineWatch.frame(GetTickCount64());
-                            DrawLocked();
+                            if (g_desktopTexture) {
+                                g_d3dContext->CopySubresourceRegion(
+                                    g_desktopTexture.get(), 0, 0, 0, 0,
+                                    texture.get(), 0, &box);
+                                g_patchBitmap = nullptr;
+                                g_candidateReady = false;
+                                g_engine.hasFrame = true;
+                                background.refresh = false;
+                                engineWatch.frame(now);
+                                if (g_wallpaperActive) {
+                                    g_d3dContext->CopyResource(
+                                        g_regionTexture.get(),
+                                        g_desktopTexture.get());
+                                    SetSourceLocked(
+                                        g_engine.renderer == g_engine.target
+                                            ? ReflectionSource::Renderer
+                                            : ReflectionSource::Host);
+                                    g_regionValid = true;
+                                    DrawLocked();
+                                } else {
+                                    int fps = g_layout.maxFps;
+                                    nextBlendFrame =
+                                        now + 1000 / (fps ? fps : 60);
+                                    BackgroundChangedLocked();
+                                }
+                            }
                         }
                     }
                 }
@@ -5459,12 +5664,30 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
         const bool proximity = settings.windowReach >= 0;
         const bool useWallpaper = UseWallpaper(settings, maximized) ||
                                   (proximity && scene.strips.empty());
-        if (!useWallpaper && (g_engine.pool || g_engine.nextProbe))
+        // Near an island, Screen still needs fresh wallpaper below its mask.
+        const bool track = useWallpaper ||
+                           (proximity && settings.reflectionSoftness > 0);
+        if (restartCapture) {
+            background = {};
+            nextBlendFrame = 0;
+        }
+        if (!track && (g_engine.pool || g_engine.nextProbe))
             CloseEngine();
         VisiblePixels fallback;
         bool needFallback = false;
         bool allowFull = false;
         const ULONGLONG now = GetTickCount64();
+        const bool forced = background.forced && now >= background.forced;
+        if (forced) {
+            background.forced = 0;
+            background.refresh = true;
+            CloseEngine();
+            engineWatch = {};
+        }
+        const bool check = track && now >= background.next;
+        bool replace = background.refresh;
+        if (check || forced)
+            background.next = now + 800;
         {
             std::lock_guard lock(g_mutex);
             const bool noImage = !g_desktopTexture || restartCapture ||
@@ -5473,8 +5696,9 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
             needFallback =
                 (proximity || useWallpaper ||
                  settings.wallpaperWhenMaximized) &&
-                noImage &&
-                (now >= g_nextFallback || useWallpaper != g_wallpaperActive);
+                ((noImage && (now >= g_nextFallback ||
+                              useWallpaper != g_wallpaperActive)) ||
+                 check || forced);
             if (!noImage)
                 g_visibleSince = 0;
             if (needFallback) {
@@ -5486,7 +5710,8 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
                 bool onDesktop =
                     focused && (focused == GetShellWindow() ||
                                 ShellHost(GetAncestor(focused, GA_ROOT), true));
-                allowFull = onDesktop || (!maximized && !scene.firstApp);
+                allowFull = (noImage || forced) &&
+                            (onDesktop || (!maximized && !scene.firstApp));
                 if (!allowFull)
                     g_visibleSince = 0;
             }
@@ -5498,14 +5723,31 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
             if (allowFull && ExposedArea(layout.source, taskbar, false)) {
                 if (!g_visibleSince)
                     g_visibleSince = now;
-                allowFull = now - g_visibleSince >= 300;
+                allowFull = forced || now - g_visibleSince >= 300;
             } else {
                 g_visibleSince = 0;
                 allowFull = false;
             }
             if (!CollectVisibleBackground(layout, taskbar, allowFull,
-                                          useWallpaper, fallback))
+                                          track, fallback))
                 fallback = VisiblePixels{};
+            if (captureHeld())
+                fallback = {};
+            if (fallback.w && !fallback.complete && (check || forced)) {
+                bool changed = background.changed(fallback);
+                if (background.pending)
+                    background.next = now + 300;
+                background.reference = fallback;
+                background.sampled = now;
+                background.verify = true;
+                if (changed) {
+                    Wh_Log(L"Wallpaper check: visible background changed");
+                    background.refresh = true;
+                    replace = true;
+                    if (!g_engine.pool)
+                        g_engine.nextProbe = 0;
+                }
+            }
         }
         bool moved;
         bool recreateFramePool = false;
@@ -5546,7 +5788,7 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
             const bool isClean = (proximity || settings.wallpaperOnly ||
                                   settings.wallpaperWhenMaximized) &&
                                  scene.clean && !maximized &&
-                                 !g_engine.hasFrame;
+                                 (!g_engine.hasFrame || background.rejected);
             if (isClean != g_cleanDesktop) {
                 g_cleanDesktop = isClean;
                 g_candidateReady = false;
@@ -5585,10 +5827,15 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
                 g_drawPending = false;
                 g_nextFallback = 0;
             }
-            if (fallback.w && !g_engine.hasFrame) {
-                bool installed = InstallVisibleBackgroundLocked(fallback);
-                if (installed && g_wallpaperActive)
-                    g_regionValid = false;
+            bool stale = background.rejected || !g_engine.hasFrame ||
+                         now - engineWatch.last > 700;
+            if (fallback.w && stale) {
+                bool installed =
+                    InstallVisibleBackgroundLocked(fallback, replace);
+                if (installed) {
+                    background.refresh = false;
+                    BackgroundChangedLocked();
+                }
             }
             if (g_cleanDesktop && g_candidateReady &&
                 GetTickCount64() - g_candidateTime >= 40) {
@@ -5599,11 +5846,12 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
                                 static_cast<UINT>(g_regionWidth),
                                 static_cast<UINT>(g_regionHeight),
                                 1};
-                if (!g_engine.hasFrame &&
+                if ((!g_engine.hasFrame || background.rejected) &&
                     UsableWallpaperFrameLocked(g_candidate.get(), strip)) {
                     std::swap(g_desktopTexture, g_candidate);
                     g_patchBitmap = nullptr;
                     g_lastDesktopCopy = GetTickCount64();
+                    background.refresh = false;
                     if (g_wallpaperActive)
                         g_regionValid = false;
                 }
@@ -5651,7 +5899,7 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
             }
         }
 
-        if (useWallpaper)
+        if (track)
             ManageEngine(layout);
 
         if (recreateFramePool) {
@@ -5696,11 +5944,9 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
 
             case WM_SETTINGCHANGE:
                 if (wParam == SPI_SETDESKWALLPAPER) {
-                    CloseEngine();
-                    std::lock_guard lock(g_mutex);
-                    ResetDesktopLocked();
-                    if (g_wallpaperActive)
-                        g_regionValid = false;
+                    // Windows can broadcast before the transition finishes.
+                    // Defer capture work to Tick, outside the broadcast.
+                    background.forced = GetTickCount64() + 850;
                 }
                 return DefWindowProcW(hwnd, message, wParam, lParam);
 
