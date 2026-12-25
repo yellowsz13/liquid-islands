@@ -2,7 +2,7 @@
 // @id              taskbar-liquid-glass-islands
 // @name            Liquid Islands
 // @description     Real-time refracting glass islands for the Windows 11 taskbar and system tray.
-// @version         2.1.0
+// @version         2.1.3
 // @author          lightshock
 // @github          https://github.com/yellowsz13
 // @donateUrl       https://ko-fi.com/lightshock
@@ -100,8 +100,10 @@ https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-tray-show-
   The reflected area follows the actual window footprint on each island.
   At the default 4 px reach, contact is subtle. Drag further to reveal more.
   Set softness to 0 for the old all-at-once switch.
-- With a full wallpaper frame cached, only the visible screen strips inside
-  nearby window bounds are copied. A temporary patch can repeat wallpaper details.
+- Progressive window reflections use the same lens, dispersion and saturation
+  as the wallpaper. A soft mask blends them after refraction. **Window
+  reflection blur** adds a minimum blur to the window layer only (default 0).
+  If the wallpaper is unavailable, the screen strip temporarily fills the lens.
 - For unrestricted live reflections disable both wallpaper options and set
   the distance to -1.
 
@@ -110,7 +112,8 @@ https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-tray-show-
 Both wallpaper modes use the same refraction, dispersion, blur and lighting
 settings as live reflections. Liquid Islands first tries the Wallpaper Engine
 renderer and its desktop host. When direct capture is unavailable, it keeps
-a clean strip of the visible desktop in memory. This can include desktop
+a clean strip of the visible desktop in memory. Moving a window across
+the islands preserves this strip while monitor capture reconnects. This can include desktop
 icons and may freeze while the wallpaper is covered.
 
 If you start with a maximized app and no cached frame, the mod mirrors a
@@ -441,6 +444,9 @@ draws on [Island Media Controls](https://github.com/usho-lear/island-media-contr
 - reflectionSoftness: 24
   $name: Reflection softness (px)
   $description: 1 to 96 softens the moving reflection boundary. 0 uses the 1.4 switch. Requires a nonnegative window reflection distance.
+- windowBlur: 0
+  $name: Window reflection blur (px)
+  $description: Minimum blur on progressive window reflections only. Set 0 to use the global blur. Range 0 to 24.
 - windowReach: 4
   $name: Window reflection distance (px)
   $description: 0 requires overlap, 1 to 100 allows a small gap, -1 restores legacy reflections. Scales with DPI. Wallpaper only overrides this.
@@ -636,6 +642,7 @@ struct Settings {
     int trayWidth = 350, trayHeight = 84, trayRight = 84, trayY = -3,
         trayRadius = 95;
     int reflectionSoftness = 24;
+    int windowBlur = 0;
     int windowReach = 4;
     int trayGap = 23, sourceGap = 8, extraHeight = 0;
 };
@@ -697,7 +704,7 @@ struct Layout {
     int radius = 0;
     int bezel = 0;
     int refraction = 0;
-    float blur = 0.0f;
+    float blur = 0.0f, windowBlur = 0.0f;
     float rim = 0.0f;
     UINT32 tintArgb = 0;
     int lensCurve = 145, edgeDirection = 2, refractionX = 100,
@@ -715,6 +722,7 @@ struct Layout {
                EqualRect(&monitor, &other.monitor) &&
                EqualRect(&region, &other.region) && radius == other.radius &&
                bezel == other.bezel && refraction == other.refraction &&
+               windowBlur == other.windowBlur &&
                blur == other.blur && rim == other.rim &&
                tintArgb == other.tintArgb && lensCurve == other.lensCurve &&
                edgeDirection == other.edgeDirection &&
@@ -856,6 +864,8 @@ void LoadSettings() {
     settings.trayY = std::clamp(Wh_GetIntSetting(L"trayY"), -300, 300);
     settings.trayRadius = std::clamp(Wh_GetIntSetting(L"trayRadius"), 0, 200);
     settings.trayGap = std::clamp(Wh_GetIntSetting(L"trayGap"), 2, 400);
+    settings.windowBlur =
+        std::clamp(Wh_GetIntSetting(L"windowBlur"), 0, 24);
     settings.reflectionSoftness =
         std::clamp(Wh_GetIntSetting(L"reflectionSoftness"), 0, 96);
     settings.windowReach =
@@ -3612,6 +3622,24 @@ struct Renderer : std::enable_shared_from_this<Renderer> {
     std::vector<RECT> g_liveStrips;
     int g_softness = 0, g_reach = 0;
     unsigned long long g_revision = 1;
+    // Guarded by g_mutex. A callback alone is not proof that a frame
+    // made it past the dirty-region and empty-frame checks.
+    struct MotionWatch {
+        ULONGLONG since = 0;
+        ULONGLONG cooldown = 0;
+        void request(ULONGLONG now) {
+            if (!since)
+                since = now;
+        }
+        bool expired(ULONGLONG now) {
+            if (!since || now < since || now - since < 450 || now < cooldown)
+                return false;
+            since = 0;
+            cooldown = now + 4000;
+            return true;
+        }
+    };
+    MotionWatch motion;
     winrt::com_ptr<ID2D1Bitmap1> g_wallView;
     winrt::com_ptr<ID3D11Texture2D> g_wallOwner;
     bool g_layoutValid;
@@ -4535,16 +4563,11 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
         }
 #endif
         const bool patch = g_source == ReflectionSource::Patch && g_patchBitmap;
-        // Mirror only the exposed patch. The rest of the effect chain,
-        // including the full-size displacement map for each island, is shared
-        // by all inputs.
-        const auto edge =
-            patch ? D2D1_BORDER_EDGE_MODE_MIRROR : D2D1_BORDER_EDGE_MODE_CLAMP;
-        g_borderEffect->SetValue(D2D1_BORDER_PROP_EDGE_MODE_X, edge);
-        g_borderEffect->SetValue(D2D1_BORDER_PROP_EDGE_MODE_Y,
-                                 g_wallpaperActive
-                                     ? D2D1_BORDER_EDGE_MODE_MIRROR
-                                     : D2D1_BORDER_EDGE_MODE_CLAMP);
+        const bool progressive = g_source == ReflectionSource::Screen &&
+                                 g_softness > 0 && g_reach >= 0 &&
+                                 !g_liveStrips.empty();
+        auto wallpaper = progressive ? WallpaperView() : nullptr;
+        const bool blend = progressive && wallpaper;
         auto baseImage = patch ? g_patchBitmap.get() : g_regionBitmap.get();
         if (directView && g_wallpaperActive && !patch &&
             g_source != ReflectionSource::Waiting) {
@@ -4554,14 +4577,33 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                 g_d3dContext->CopyResource(g_regionTexture.get(),
                                            g_desktopTexture.get());
         }
-        g_borderEffect->SetInput(0, baseImage);
+        // The two passes share the full optical chain. Only the input
+        // and optional pre-blur change. Mirror instead of stretching the
+        // last scanline into the lower rim of the glass.
+        float liveBlur = progressive ? std::max(layout.blur, layout.windowBlur)
+                                     : layout.blur;
+        bool filtering = liveBlur > 0.f;
+        auto selectInput = [&](ID2D1Bitmap1* bitmap, float blur) {
+            g_borderEffect->SetValue(
+                D2D1_BORDER_PROP_EDGE_MODE_X,
+                bitmap == g_patchBitmap.get() ? D2D1_BORDER_EDGE_MODE_MIRROR
+                                              : D2D1_BORDER_EDGE_MODE_CLAMP);
+            g_borderEffect->SetValue(
+                D2D1_BORDER_PROP_EDGE_MODE_Y,
+                (g_wallpaperActive || progressive) ? D2D1_BORDER_EDGE_MODE_MIRROR
+                                                  : D2D1_BORDER_EDGE_MODE_CLAMP);
+            g_borderEffect->SetInput(0, bitmap);
+            if (filtering)
+                g_blurEffect->SetValue(
+                    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, blur);
+        };
         ID2D1Effect* base = g_borderEffect.get();
-        if (layout.blur > 0.0f) {
+        if (filtering) {
             g_blurEffect->SetInputEffect(0, base);
-            g_blurEffect->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-                                   layout.blur);
             base = g_blurEffect.get();
         }
+        if (!blend)
+            selectInput(baseImage, liveBlur);
         ID2D1Effect* output = base;
         if (layout.refraction != 0 && g_lensMap) {
             float scale =
@@ -4595,12 +4637,8 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
             }
         }
 
-        const bool progressive = g_source == ReflectionSource::Screen &&
-                                 g_softness > 0 && g_reach >= 0 &&
-                                 !g_liveStrips.empty();
-        auto wallpaper = progressive ? WallpaperView() : nullptr;
         bool visibleMask[2]{};
-        if (progressive)
+        if (blend)
             for (int i = 0; i < layout.Count(); ++i)
                 visibleMask[i] =
                     PrepareCoverage(g_shapes[i], layout.Part(i).glass);
@@ -4631,28 +4669,16 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                                         D2D1_INTERPOLATION_MODE_LINEAR,
                                         D2D1_COMPOSITE_MODE_SOURCE_OVER);
             };
-            if (progressive) {
-                if (wallpaper) {
-                    g_borderEffect->SetValue(D2D1_BORDER_PROP_EDGE_MODE_X,
-                                             wallpaper == g_patchBitmap.get()
-                                                 ? D2D1_BORDER_EDGE_MODE_MIRROR
-                                                 : D2D1_BORDER_EDGE_MODE_CLAMP);
-                    g_borderEffect->SetValue(D2D1_BORDER_PROP_EDGE_MODE_Y,
-                                             D2D1_BORDER_EDGE_MODE_MIRROR);
-                    g_borderEffect->SetInput(0, wallpaper);
-                    drawLens();
-                    g_borderEffect->SetInput(0, g_regionBitmap.get());
-                    g_borderEffect->SetValue(D2D1_BORDER_PROP_EDGE_MODE_X,
-                                             D2D1_BORDER_EDGE_MODE_CLAMP);
-                    g_borderEffect->SetValue(D2D1_BORDER_PROP_EDGE_MODE_Y,
-                                             D2D1_BORDER_EDGE_MODE_CLAMP);
-                }
+            if (blend) {
+                selectInput(wallpaper, layout.blur);
+                drawLens();
                 if (visibleMask[part]) {
+                    selectInput(g_regionBitmap.get(), liveBlur);
                     g_d2dContext->PushLayer(
                         D2D1::LayerParameters1(
                             D2D1::RectF(0, 0, width, height), nullptr,
                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            D2D1::IdentityMatrix(), 1.f, shape.mask.get(),
+                            D2D1::IdentityMatrix(), 0.78f, shape.mask.get(),
                             D2D1_LAYER_OPTIONS1_NONE),
                         nullptr);
                     drawLens();
@@ -4915,6 +4941,17 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
         UINT32 rgb[48]{};
         int width = 0, height = 0;
         bool pending = false, refresh = false;
+        RECT baselineArea{};
+
+        // A different visible gap tells us nothing about a wallpaper change.
+        // A partial sample is a startup fallback, never a reason by itself
+        // to evict a full static reflection.
+        static bool allowSample(bool haveFull, bool fullSample, bool notified,
+                                bool confirmed, bool live, bool animated) {
+            if (fullSample || !haveFull || notified)
+                return true;
+            return !live && animated && confirmed;
+        }
         // Store one exposed rectangle per monitor. Only the renderer thread
         // examines this data. No readback is needed on ordinary frames.
         VisiblePixels reference;
@@ -4974,8 +5011,17 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
         bool changed(const VisiblePixels& pixels) {
             if (pixels.w <= 0 || pixels.h <= 0 || pixels.complete)
                 return false;
-            bool baseline = width == 0;
-            bool resized = width != pixels.w || height != pixels.h;
+            const RECT& r = pixels.area;
+            bool baseline = width != pixels.w || height != pixels.h ||
+                            r.left != baselineArea.left ||
+                            r.top != baselineArea.top ||
+                            r.right != baselineArea.right ||
+                            r.bottom != baselineArea.bottom;
+            if (baseline) {
+                baselineArea = r;
+                pending = false;
+                misses = 0;
+            }
             UINT32 sample[48]{};
             int different = 0;
             for (int i = 0; i < 48; ++i) {
@@ -4992,12 +5038,12 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                 }
             }
             // Confirm a broad change twice to ignore brief overlays.
-            if (!baseline && (resized || different >= 8) && !pending) {
+            if (!baseline && different >= 8 && !pending) {
                 pending = true;
                 return false;
             }
             pending = false;
-            if (!baseline && !resized && different < 8)
+            if (!baseline && different < 8)
                 return false;
             width = pixels.w;
             height = pixels.h;
@@ -5261,7 +5307,7 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
         if (g_wallpaperActive && (!g_cleanDesktop || g_candidateReady ||
                                   GetTickCount64() - g_cleanSince < 250))
             return;
-        if (g_regionValid &&
+        if (g_regionValid && !motion.since &&
             !(g_cleanDesktop &&
               (!g_desktopTexture || g_lastDesktopCopy < g_cleanSince)) &&
             !FrameTouchesRegionLocked(frame))
@@ -5314,8 +5360,11 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
         StageDesktopLocked(frameTexture.get(), box);
         if (g_wallpaperActive)
             return;
+        motion.since = 0;
         SetSourceLocked(ReflectionSource::Screen);
-        if (g_desktopTexture && !g_liveStrips.empty()) {
+        // A hard cut before displacement would refract the cut itself.
+        // Only the legacy path still needs pre-composited strips.
+        if (g_desktopTexture && !g_liveStrips.empty() && g_softness <= 0) {
             g_d3dContext->CopyResource(g_regionTexture.get(),
                                        g_desktopTexture.get());
             for (const auto& strip : g_liveStrips) {
@@ -6120,6 +6169,7 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
             layout.radius = layout.trayRadius;
         layout.bezel = std::max(1, scale(settings.bezelWidth));
         layout.refraction = scale(settings.refraction);
+        layout.windowBlur = float(scale(settings.windowBlur));
         layout.blur = static_cast<float>(scale(settings.blur));
         layout.rim = settings.rimHighlight / 100.0f;
         layout.tintArgb = settings.tintArgb;
@@ -6139,9 +6189,10 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
         layout.shadeWidth = std::max(1, scale(settings.shadeWidth));
         layout.maxFps = settings.maxFps;
 
-        // The blur and an outward refraction both sample beyond the glass.
+        // Both optical passes need padding for their largest blur kernel.
         int pad =
-            static_cast<int>(std::ceil(layout.blur * 3.0f)) +
+            static_cast<int>(std::ceil(
+                std::max(layout.blur, layout.windowBlur) * 3.0f)) +
             static_cast<int>(std::ceil(std::abs(layout.refraction) *
                                        (1.0 + layout.dispersion / 100.0))) +
             2;
@@ -6371,6 +6422,7 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
         if (!secondary)
             NowPlaying::tick(taskbar, layout, settings);
         bool restartCapture;
+        bool sameDisplay;
         {
             std::lock_guard lock(g_mutex);
             if (!CreateDevicesLocked()) {
@@ -6383,9 +6435,9 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                     compactPool ? std::min(originalD2DBudget, budget)
                                 : originalD2DBudget);
             }
-            restartCapture = policyChanged || g_captureMonitor != monitor ||
-                             (g_regionTexture &&
-                              !EqualRect(&g_layout.monitor, &layout.monitor));
+            sameDisplay = g_captureMonitor == monitor && g_regionTexture &&
+                          EqualRect(&g_layout.monitor, &layout.monitor);
+            restartCapture = policyChanged || !sameDisplay;
         }
         if (restartCapture) {
             StopCapture();
@@ -6420,6 +6472,13 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
         }
         const bool check = track && now >= background.next;
         bool replace = background.refresh;
+        const bool liveContact = !scene.strips.empty();
+        bool confirmed = false;
+        if (liveContact) {
+            background.pending = false;
+            background.verify = false;
+            background.misses = 0;
+        }
         if (check || forced)
             background.next = now + 800;
         {
@@ -6484,16 +6543,17 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                 fallback = VisiblePixels{};
             if (captureHeld())
                 fallback = {};
-            if (stripsOnly) {
+            if (stripsOnly)
                 replace = true;
-            } else if (fallback.w && !fallback.complete && (check || forced)) {
-                bool changed = background.changed(fallback);
+            if (fallback.w && !fallback.complete && (check || forced) &&
+                !liveContact) {
+                confirmed = background.changed(fallback);
                 if (background.pending)
                     background.next = now + 300;
                 background.reference = fallback;
                 background.sampled = now;
-                background.verify = true;
-                if (changed) {
+                background.verify = !stripsOnly;
+                if (confirmed) {
                     Wh_Log(L"Wallpaper check: visible background changed");
                     background.refresh = true;
                     replace = true;
@@ -6504,6 +6564,8 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
         }
         bool moved;
         bool recreateFramePool = false;
+        bool reopenMonitor = false;
+        bool startedMonitor = false;
         bool cached;
         {
             std::lock_guard lock(g_mutex);
@@ -6554,6 +6616,7 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                 (restartCapture || now - lastScreenStart >= 750)) {
                 lastScreenStart = now;
                 if (StartCaptureLocked(monitor)) {
+                    startedMonitor = true;
                     screenWatch = {};
                     invalidSince = 0;
                     retriedPool = false;
@@ -6589,9 +6652,15 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                 g_softness = softness;
                 g_reach = scene.reach;
                 ++g_revision;
+                if (!useWallpaper)
+                    motion.request(now);
                 if (!useWallpaper && !sourceChanged && g_regionValid)
                     g_drawPending = true;
             }
+            if (useWallpaper)
+                motion.since = 0;
+            else if (sourceChanged || startedMonitor)
+                motion.request(now);
             const bool isClean = !stripsOnly &&
                                  (proximity || settings.wallpaperOnly ||
                                   settings.wallpaperWhenMaximized) &&
@@ -6628,8 +6697,12 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                 if (regionMoved)
                     g_regionValid = false;
             }
-            if (restartCapture || regionMoved) {
+            if (regionMoved || (restartCapture && !sameDisplay)) {
                 ResetDesktopLocked();
+                g_engine.hasFrame = false;
+            } else if (restartCapture) {
+                g_candidateReady = false;
+                g_regionValid = false;
                 g_engine.hasFrame = false;
             }
             if (sourceChanged) {
@@ -6646,7 +6719,12 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
             }
             bool stale = background.rejected || !g_engine.hasFrame ||
                          now - engineWatch.last > 700;
-            if (fallback.w && stale &&
+            // A quiet engine is normal on a still image. Keeping the
+            // complete texture also keeps both islands in the same space.
+            bool allowed = BackgroundProbe::allowSample(
+                !!g_desktopTexture, fallback.complete, forced, confirmed,
+                liveContact, stripsOnly || !!g_engine.pool);
+            if (fallback.w && stale && allowed &&
                 (!pacing.adaptive || !g_patchBitmap || replace ||
                  fallback.complete || !g_regionValid)) {
                 bool installed =
@@ -6698,7 +6776,7 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                 PaintWallpaperLocked();
             } else if (!g_wallpaperActive && !g_regionValid &&
                        (moved || sourceChanged) && !restartCapture &&
-                       g_framePool) {
+                       !startedMonitor && g_framePool) {
                 recreateFramePool = true;
             } else if (moved && g_regionValid) {
                 DrawLocked();
@@ -6713,13 +6791,18 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                 if (!g_regionValid && !invalidSince)
                     invalidSince = tick;
                 bool missing = invalidSince && tick - invalidSince >= 1800;
-                if (!recreateFramePool &&
+                if (motion.expired(tick)) {
+                    Wh_Log(L"Window moved without a usable frame, retrying capture");
+                    poolFallback = true;
+                    recreateFramePool = false;
+                    reopenMonitor = true;
+                } else if (!recreateFramePool &&
                     (missing ? tick >= screenWatch.retryAfter
                              : (g_regionValid && screenWatch.recover(tick)))) {
                     if (missing && retriedPool) {
                         poolFallback = true;
                         Wh_Log(L"Screen pool still empty, reopening session");
-                        g_needRestart = true;
+                        reopenMonitor = true;
                     } else {
                         recreateFramePool = true;
                         retriedPool = missing;
@@ -6757,8 +6840,15 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
                     PoolSize(), size);
                 requestedScreen = PoolBytes(size.Width, size.Height, PoolSize());
             } catch (...) {
-                g_needRestart = true;
+                reopenMonitor = true;
             }
+        }
+        // Recover a stalled monitor independently. A device reset would
+        // erase the only clean wallpaper while a window covers the strip.
+        if (reopenMonitor) {
+            StopMonitor(false);
+            lastScreenStart = 0;
+            pacing.keepScreen(now);
         }
 
         if (moved || !IsWindowVisible(g_hwnd) ||
