@@ -19,6 +19,11 @@
 Real-time refracting glass for the native Windows 11 taskbar, with a separate
 glass island for the system tray.
 
+![Liquid Islands preview 1](https://raw.githubusercontent.com/yellowsz13/liquid-islands/main/preview1.png)
+![Liquid Islands preview 2](https://raw.githubusercontent.com/yellowsz13/liquid-islands/main/preview2.png)
+
+![Liquid Islands demo](https://raw.githubusercontent.com/yellowsz13/liquid-islands/main/preview.gif)
+
 ## Features
 
 - Adjustable refraction, lens curvature and chromatic dispersion
