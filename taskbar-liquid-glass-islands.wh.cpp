@@ -2,7 +2,7 @@
 // @id              taskbar-liquid-glass-islands
 // @name            Liquid Islands
 // @description     Real-time refracting glass islands for the Windows 11 taskbar and system tray.
-// @version         2.1.3
+// @version         2.1.5
 // @author          lightshock
 // @github          https://github.com/yellowsz13
 // @donateUrl       https://ko-fi.com/lightshock
@@ -33,6 +33,17 @@ glass island for the system tray.
 - Configurable render frame rate and cached lighting maps
 - Automatic wallpaper reflections for maximized and fullscreen applications
 - Optional wallpaper-only reflections for both islands
+
+## Hide the right side
+
+**Hide entire right side** hides the primary tray, clock, date, quick settings
+icons, notification area, media controls and the right glass island together.
+Windows keeps its native layout space. The hidden tray does not accept mouse
+input. Use Win+A for quick settings or Win+N for notifications. Turn this off
+to restore the previous layout. The secondary setting works independently
+when multiple monitors are enabled. Both options are off by default.
+
+This release removes the experimental flashing background changes from 2.1.4.
 
 ## Secondary displays
 
@@ -196,6 +207,9 @@ draws on [Island Media Controls](https://github.com/usho-lear/island-media-contr
 - secondaryDockOn: true
   $name: Secondary | Show main dock glass
   $description: Keep the clock island on its own. 
+- secondaryHideRightSide: false
+  $name: Secondary | Hide entire right side
+  $description: Hide the native tray and right glass on secondary taskbars. Requires multiple monitors.
 - secondaryTrayEnabled: true
   $name: Secondary | Show clock island
   $description: Turn off to keep only the main dock. The clock stays visible. 
@@ -418,6 +432,9 @@ draws on [Island Media Controls](https://github.com/usho-lear/island-media-contr
 - maxFps: 60
   $name: Render frame rate limit (FPS)
   $description: 15 to 120. 0 removes the additional render limit. Screen capture can run more frequently.
+- hideRightSide: false
+  $name: Hide entire right side
+  $description: Hide the primary tray, clock, date, network, sound, notification icons, media player and right glass together. Turn off to restore your settings.
 - trayEnabled: true
   $name: Separate system tray island
   $description: Creates a second lens on the right with a gap between the islands.
@@ -636,6 +653,7 @@ struct Settings {
     bool singlePass = false;
     int wallpaperFps = 30;
     int horizontalOffset = 0, verticalOffset = -5, maxFps = 60;
+    bool hideRightSide = false;
     bool trayEnabled = true;
     bool wallpaperOnly = false;
     bool wallpaperWhenMaximized = true;
@@ -768,6 +786,18 @@ UINT32 ParseColor(PCWSTR text, UINT32 fallback) {
         value |= 0xFF000000;
     }
     return static_cast<UINT32>(value);
+}
+
+// Apply only to the in-memory copies. Reloading settings restores the
+// original player, clock and island preferences without writing over them.
+void applyTrayVisibility(Settings& s) {
+    if (!s.hideRightSide)
+        return;
+    s.trayEnabled = false;
+    s.musicEnabled = false;
+    s.trayInset = 0;
+    s.clockBold = false;
+    s.clockTime = s.clockDate = 0;
 }
 
 void LoadSettings() {
@@ -904,6 +934,10 @@ void LoadSettings() {
     other.saturation = number(L"secondarySaturation", 0, 300);
     other.refraction = number(L"secondaryRefraction", -300, 300);
     other.trayRight = std::max(0, other.trayRight + other.trayInset);
+    settings.hideRightSide = Wh_GetIntSetting(L"hideRightSide") != 0;
+    other.hideRightSide = Wh_GetIntSetting(L"secondaryHideRightSide") != 0;
+    applyTrayVisibility(settings);
+    applyTrayVisibility(other);
     other.glassOn = other.glassOn && (other.dockOn || other.trayEnabled);
     std::lock_guard lock(g_settingsMutex);
     g_secondary = other;
@@ -1550,15 +1584,50 @@ void style(Element e, const Settings& opt) {
         }
     }
 }
-void visit(Object root, const Settings& opt) {
+// Only called from the taskbar thread, once per matching container.
+// Keep layout stable and leave the child icons and their bindings alone.
+bool hideTrayContainer(Element e) {
+    auto name = e.Name();
+    if (name != L"SystemTrayFrameGrid" && name != L"NotificationCenterButton" &&
+        !isType(e, L"SystemTray.SystemTrayFrame"))
+        return false;
+
+    for (auto& change : state->changed)
+        if (change.ref.get() == e) {
+            if (e.IsHitTestVisible())
+                e.IsHitTestVisible(false);
+            if (e.Opacity() != 0)
+                e.Opacity(0);
+            return true;
+        }
+
+    const double opacity = e.Opacity();
+    const bool hit = e.IsHitTestVisible();
+    state->remember(e, [opacity, hit](Element v) {
+        if (opacity != 0 && v.Opacity() == 0)
+            v.Opacity(opacity);
+        if (hit && !v.IsHitTestVisible())
+            v.IsHitTestVisible(true);
+    });
+    if (hit)
+        e.IsHitTestVisible(false);
+    if (opacity != 0)
+        e.Opacity(0);
+    return true;
+}
+
+void visit(Object root, const Settings& opt, bool taskbarTree = false) {
     if (!root)
         return;
     std::vector<Object> nodes{root};
     for (size_t i = 0; i < nodes.size() && i < 10000; ++i)
         try {
             auto v = nodes[i];
-            if (auto e = v.try_as<Element>())
+            if (auto e = v.try_as<Element>()) {
+                if (taskbarTree && opt.hideRightSide && hideTrayContainer(e))
+                    continue;
                 style(e, opt);
+            }
             int n = Tree::GetChildrenCount(v);
             for (int j = 0; j < n && nodes.size() < 10000; ++j)
                 nodes.push_back(Tree::GetChild(v, j));
@@ -1585,7 +1654,8 @@ void onUi(HWND bar) {
             return;
     }
     auto opt = GetSettings();
-    if (!opt.multiMonitor && !opt.roundPreviews && !opt.clearButtons &&
+    if (!opt.hideRightSide && !opt.multiMonitor && !opt.roundPreviews &&
+        !opt.clearButtons &&
         !opt.clearNativeBar && !opt.trayInset && !opt.clockBold &&
         !opt.clockDate && !opt.clockTime && !opt.musicEnabled)
         return;
@@ -1633,7 +1703,7 @@ void onUi(HWND bar) {
         scanningTray = true;
         extent = 0;
         try {
-            visit(root.Content(), opt);
+            visit(root.Content(), opt, true);
         } catch (...) {
         }
         scanningTray = false;
@@ -1648,7 +1718,7 @@ void onUi(HWND bar) {
                     continue;
                 try {
                     if (auto extra = rootFor(secondary, true))
-                        visit(extra.Content(), other);
+                        visit(extra.Content(), other, true);
                 } catch (...) {
                 }
             }
@@ -6342,7 +6412,8 @@ float4 pixelMain(float4 pos : SV_Position) : SV_Target {
             return;
         }
         if (!secondary)
-            if (settings.multiMonitor || settings.clearNativeBar ||
+            if (settings.hideRightSide || settings.multiMonitor ||
+                settings.clearNativeBar ||
                 settings.clearButtons || settings.roundPreviews ||
                 settings.trayInset || settings.clockTime ||
                 settings.clockDate || settings.clockBold ||
